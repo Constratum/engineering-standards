@@ -424,9 +424,13 @@ class SlabPunchingShearCapacity_12_7:
             position_load_area: Position of load: "interior", "edge", or "corner"
             critical_section_shape: "circular" keeps the equivalent-circle perimeter
                 used by existing callers. "rectangular" uses the clause 12.7
-                perimeter around the rectangular loaded area.
+                perimeter around the rectangular loaded area, reduced at an
+                edge or a corner. "rectangular_full" keeps the interior
+                perimeter 2(L + d) + 2(B + d) at every position. The position
+                still sets alpha_s.
             free_edge_parallel_to: Required for a rectangular edge. "length" or
                 "width" names the plate side that runs parallel to the free edge.
+                Not used by "rectangular_full".
         """
         self.thickness_slab = thickness_slab
         self.concrete_strength = concrete_strength
@@ -454,9 +458,14 @@ class SlabPunchingShearCapacity_12_7:
         if self.length_base_plate <= 0 or self.width_base_plate <= 0:
             raise ValueError("Base plate dimensions must be positive")
 
-        if self.critical_section_shape not in ("circular", "rectangular"):
+        if self.critical_section_shape not in (
+            "circular",
+            "rectangular",
+            "rectangular_full",
+        ):
             raise ValueError(
-                "critical_section_shape must be 'circular' or 'rectangular', "
+                "critical_section_shape must be 'circular', 'rectangular' or "
+                "'rectangular_full', "
                 f"got {self.critical_section_shape!r}."
             )
         if (
@@ -496,6 +505,10 @@ class SlabPunchingShearCapacity_12_7:
     def _calculate_perimeter_critical_section(self) -> float:
         """Calculate perimeter of critical section bo at d/2 from face of support - Section 12.7.1(b)"""
         d = self.thickness_slab
+        if self.critical_section_shape == "rectangular_full":
+            return 2.0 * (
+                (self.length_base_plate + d) + (self.width_base_plate + d)
+            )
         if self.critical_section_shape == "rectangular":
             return self._rectangular_perimeter_critical_section(d)
 
