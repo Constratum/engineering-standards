@@ -1368,3 +1368,295 @@ def combined_axial_tension_bending_7_2_5(Nt, Mbx, Mby, na, mtx, mty, Zx, Zy, fy)
     else:
         compliance = True
     return compliance, max_unity
+
+
+def _finite(value, name):
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a finite number.")
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a finite number.") from None
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number.")
+    return value
+
+
+def _poisson_ratio(nu):
+    nu = _finite(nu, "nu")
+    if abs(nu) >= 1.0:
+        raise ValueError("nu must have absolute value less than 1.")
+    return nu
+
+
+## Section 2.2: Effective widths for the Effective Width Method
+def plate_buckling_stress_2_2_1_2(k, E, nu, t, b):
+    """Clause 2.2.1.2 elastic plate buckling stress.
+
+    fcr = k * pi^2 * E / (12 * (1 - nu^2)) * (t / b)^2
+    """
+    k = positive(k, "k")
+    E = positive(E, "E")
+    t = positive(t, "t")
+    b = positive(b, "b")
+    nu = _poisson_ratio(nu)
+    return k * math.pi**2 * E / (12.0 * (1.0 - nu**2)) * (t / b) ** 2
+
+
+def plate_slenderness_2_2_1_2(f_star, fcr):
+    """Clause 2.2.1.2 plate slenderness lambda = sqrt(f* / fcr)."""
+    f_star = positive(f_star, "f_star")
+    fcr = positive(fcr, "fcr")
+    return math.sqrt(f_star / fcr)
+
+
+def effective_width_factor_2_2_1_2(slenderness):
+    """Clause 2.2.1.2 effective-width factor rho.
+
+    rho = 1 when lambda <= 0.673, otherwise (1 - 0.22 / lambda) / lambda.
+    """
+    slenderness = _finite(slenderness, "slenderness")
+    if slenderness < 0.0:
+        raise ValueError("slenderness must not be negative.")
+    if slenderness <= 0.673:
+        return 1.0
+    rho = (1.0 - 0.22 / slenderness) / slenderness
+    if rho > 1.0:
+        return 1.0
+    if rho < 0.0:
+        raise ValueError("Effective width factor is negative.")
+    return rho
+
+
+def effective_width_2_2_1_2(b, t, f_star, k, E, nu):
+    """Clause 2.2.1.2 effective width be = rho * b.
+
+    Returns (be, rho, slenderness, fcr).
+    """
+    b = positive(b, "b")
+    fcr = plate_buckling_stress_2_2_1_2(k, E, nu, t, b)
+    slenderness = plate_slenderness_2_2_1_2(f_star, fcr)
+    rho = effective_width_factor_2_2_1_2(slenderness)
+    return rho * b, rho, slenderness, fcr
+
+
+def web_buckling_coefficient_2_2_3_2(psi):
+    """Clause 2.2.3.2 plate buckling coefficient for a stiffened web.
+
+    k = 4 + 2(1 - psi)^3 + 2(1 - psi), with psi = f2 / f1 <= 1.
+    """
+    psi = _finite(psi, "psi")
+    if psi > 1.0:
+        raise ValueError("psi must not exceed 1. f1 is the compression edge.")
+    one_minus = 1.0 - psi
+    return 4.0 + 2.0 * one_minus**3 + 2.0 * one_minus
+
+
+def web_effective_widths_2_2_3_2(h, t, f1, f2, E, nu):
+    """Clause 2.2.3.2 effective widths of a stiffened web under a stress gradient.
+
+    f1 is the compression-edge stress and f2 is the other edge. Compression is
+    positive. Returns the retained widths, the ineffective compression width,
+    and the plate slenderness values.
+    """
+    h = positive(h, "h")
+    t = positive(t, "t")
+    f1 = _finite(f1, "f1")
+    f2 = _finite(f2, "f2")
+    E = positive(E, "E")
+    if f1 <= 0.0:
+        raise ValueError("f1, the compression-edge stress, must be positive.")
+    if f2 > f1:
+        raise ValueError("f2 must not exceed f1. f1 is the compression edge.")
+    psi = f2 / f1
+    k = web_buckling_coefficient_2_2_3_2(psi)
+    be, rho, slenderness, fcr = effective_width_2_2_1_2(h, t, f1, k, E, nu)
+    be1 = be / (3.0 - psi)
+    if psi <= -0.236:
+        be2 = be / 2.0
+    else:
+        be2 = be - be1
+    if f2 < 0.0:
+        compression_depth = h / (1.0 - psi)
+    else:
+        compression_depth = h
+    tension_depth = h - compression_depth
+    ineffective_width = max(0.0, compression_depth - be1 - be2)
+    return {
+        "be": be,
+        "be1": be1,
+        "be2": be2,
+        "compression_depth": compression_depth,
+        "tension_depth": tension_depth,
+        "ineffective_width": ineffective_width,
+        "psi": psi,
+        "k": k,
+        "rho": rho,
+        "slenderness": slenderness,
+        "fcr": fcr,
+    }
+
+
+def section_moment_capacity_3_3_2_2(Ze, fy):
+    """Clause 3.3.2.2 nominal section moment Ms = Ze * fy. Unfactored."""
+    Ze = positive(Ze, "Ze")
+    fy = positive(fy, "fy")
+    return Ze * fy
+
+
+def closed_box_lateral_buckling_3_3_3_2_2(Lb, Cb, fy, Zf, E, G, J, Iy):
+    """Clause 3.3.3.2.2 closed-box limiting length and elastic buckling moment.
+
+    lu = 0.36 * Cb * pi / (fy * Zf) * sqrt(E * G * J * Iy)
+    Mo = Cb * pi / Lb * sqrt(E * G * J * Iy)
+
+    Returns (lu, Mo, lambda_b, My).
+    """
+    Lb = positive(Lb, "Lb")
+    Cb = positive(Cb, "Cb")
+    fy = positive(fy, "fy")
+    Zf = positive(Zf, "Zf")
+    E = positive(E, "E")
+    G = positive(G, "G")
+    J = positive(J, "J")
+    Iy = positive(Iy, "Iy")
+    buckling_term = math.sqrt(E * G * J * Iy)
+    My = Zf * fy
+    lu = 0.36 * Cb * math.pi / (fy * Zf) * buckling_term
+    Mo = Cb * math.pi / Lb * buckling_term
+    lambda_b = math.sqrt(My / Mo)
+    return lu, Mo, lambda_b, My
+
+
+def critical_moment_3_3_3_2_1(My, Mo):
+    """Clause 3.3.3.2.1 critical moment from lambda_b = sqrt(My / Mo).
+
+    Mc = My when lambda_b <= 0.60.
+    Mc = 1.11 * My * (1 - 10 * lambda_b^2 / 36) when 0.60 < lambda_b < 1.336.
+    Mc = My / lambda_b^2 when lambda_b >= 1.336.
+    Mc does not exceed My.
+
+    Returns (Mc, lambda_b).
+    """
+    My = positive(My, "My")
+    Mo = positive(Mo, "Mo")
+    lambda_b = math.sqrt(My / Mo)
+    if lambda_b <= 0.60:
+        Mc = My
+    elif lambda_b < 1.336:
+        Mc = 1.11 * My * (1.0 - 10.0 * lambda_b**2 / 36.0)
+    else:
+        Mc = My / lambda_b**2
+    if Mc > My:
+        Mc = My
+    return Mc, lambda_b
+
+
+def web_shear_capacity_3_3_4_1(d1, tw, fy, E, kv):
+    """Clause 3.3.4.1 nominal shear capacity of one web.
+
+    Yielding: Vv = 0.64 * fy * d1 * tw when d1/tw <= sqrt(E*kv/fy).
+    Inelastic: Vv = 0.64 * tw^2 * sqrt(E*kv*fy) up to 1.415 times that limit.
+    Elastic: Vv = 0.905 * E * kv * tw^3 / d1 beyond it.
+    """
+    d1 = positive(d1, "d1")
+    tw = positive(tw, "tw")
+    fy = positive(fy, "fy")
+    E = positive(E, "E")
+    kv = positive(kv, "kv")
+    slenderness = d1 / tw
+    limit_1 = math.sqrt(E * kv / fy)
+    limit_2 = 1.415 * limit_1
+    if slenderness <= limit_1:
+        Vv = 0.64 * fy * d1 * tw
+    elif slenderness <= limit_2:
+        Vv = 0.64 * tw**2 * math.sqrt(E * kv * fy)
+    else:
+        Vv = 0.905 * E * kv * tw**3 / d1
+    if not math.isfinite(Vv) or Vv <= 0.0:
+        raise ValueError("Web shear capacity is not positive.")
+    return Vv
+
+
+def combined_bending_and_shear_3_3_5(M_star, V_star, phi_b, Ms, phi_v, Vv):
+    """Clause 3.3.5 combined bending and shear ratio.
+
+    (M* / (phi_b * Ms))^2 + (V* / (phi_v * Vv))^2
+    M* and V* are design-action magnitudes.
+    """
+    M_star = _finite(M_star, "M_star")
+    V_star = _finite(V_star, "V_star")
+    phi_b = positive(phi_b, "phi_b")
+    Ms = positive(Ms, "Ms")
+    phi_v = positive(phi_v, "phi_v")
+    Vv = positive(Vv, "Vv")
+    return (abs(M_star) / (phi_b * Ms)) ** 2 + (abs(V_star) / (phi_v * Vv)) ** 2
+
+
+def flexural_buckling_stress_3_4_2(fy, E, le, r):
+    """Clause 3.4.2 flexural buckling stress.
+
+    foc = pi^2 * E / (le / r)^2
+    lambda_c = sqrt(fy / foc)
+    fn = fy * 0.658^(lambda_c^2) when lambda_c <= 1.5
+    fn = 0.877 * fy / lambda_c^2 when lambda_c > 1.5
+
+    Returns (fn, foc, lambda_c).
+    """
+    fy = positive(fy, "fy")
+    E = positive(E, "E")
+    le = positive(le, "le")
+    r = positive(r, "r")
+    foc = math.pi**2 * E / (le / r) ** 2
+    lambda_c = math.sqrt(fy / foc)
+    if lambda_c <= 1.5:
+        fn = fy * (0.658 ** (lambda_c**2))
+    else:
+        fn = 0.877 * fy / lambda_c**2
+    if not math.isfinite(fn) or fn <= 0.0:
+        raise ValueError("Flexural buckling stress is not positive.")
+    return fn, foc, lambda_c
+
+
+def compression_member_capacity_3_4_1(Ae, fn):
+    """Clause 3.4.1 nominal compression member capacity Nc = Ae * fn. Unfactored."""
+    Ae = positive(Ae, "Ae")
+    fn = positive(fn, "fn")
+    return Ae * fn
+
+
+def closed_box_uniform_compression_effective_area_2_2_1_2(
+    gross_area, width, depth, thickness, f_star, E, nu
+):
+    """Effective area of a rectangular closed box in uniform compression.
+
+    Flat widths are the outer width and depth minus two thicknesses, which is
+    the sharp-corner flat. Both flanges and both webs are stiffened elements
+    at k = 4. The ineffective flat area is removed from the supplied gross area,
+    so corners and any extra interlocking material in that gross area stay.
+
+    Returns (Ae, be_flange, be_web).
+    """
+    gross_area = positive(gross_area, "gross_area")
+    width = positive(width, "width")
+    depth = positive(depth, "depth")
+    thickness = positive(thickness, "thickness")
+    flange = width - 2.0 * thickness
+    web = depth - 2.0 * thickness
+    if flange <= 0.0 or web <= 0.0:
+        raise ValueError(
+            "Flat flange and web widths must be positive. "
+            "width and depth must exceed twice the thickness."
+        )
+    be_flange, _, _, _ = effective_width_2_2_1_2(
+        flange, thickness, f_star, 4.0, E, nu
+    )
+    be_web, _, _, _ = effective_width_2_2_1_2(web, thickness, f_star, 4.0, E, nu)
+    lost = 2.0 * (flange - be_flange) * thickness + 2.0 * (web - be_web) * thickness
+    area = gross_area - lost
+    if not math.isfinite(area) or area <= 0.0:
+        raise ValueError(
+            f"Effective area {area} is not positive. Gross area {gross_area}, "
+            f"ineffective area {lost}."
+        )
+    return area, be_flange, be_web
