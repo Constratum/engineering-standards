@@ -2971,3 +2971,171 @@ class LVLDesignValues:
         """
 
         return summary.strip()
+
+class NailedJoint:
+    """Type 1 nailed joints, AS 1720.1:2010 Clause 4.2.
+
+    Characteristic capacities are Table 4.1(A) and Table 4.1(B). The capacity
+    factor for nails is Table 2.2 and depends on the member category.
+    """
+
+    TABULATED_DIAMETERS_MM = (2.5, 2.8, 3.15, 3.75, 4.5, 5.0, 5.6)
+
+    # Table 4.1(A) — unseasoned timber, single shear, side grain, N per nail.
+    TABLE_4_1_A = {
+        "J1": (975, 1180, 1445, 1960, 2700, 3245, 3955),
+        "J2": (765, 930, 1135, 1550, 2125, 2565, 3125),
+        "J3": (545, 665, 810, 1105, 1520, 1830, 2225),
+        "J4": (385, 470, 575, 780, 1075, 1300, 1595),
+        "J5": (295, 355, 445, 590, 810, 975, 1180),
+        "J6": (220, 265, 325, 445, 620, 740, 885),
+    }
+
+    # Table 4.1(B) — seasoned timber, single shear, side grain, N per nail.
+    TABLE_4_1_B = {
+        "JD1": (1285, 1565, 1920, 2610, 3570, 4310, 5250),
+        "JD2": (975, 1180, 1445, 1960, 2700, 3245, 3955),
+        "JD3": (765, 930, 1135, 1550, 2125, 2565, 3125),
+        "JD4": (545, 665, 810, 1110, 1520, 1830, 2225),
+        "JD5": (445, 545, 680, 915, 1255, 1505, 1830),
+        "JD6": (340, 415, 500, 695, 945, 1135, 1385),
+    }
+
+    # Table 2.2, nails conforming to AS 2334.
+    PHI_BY_MEMBER_CATEGORY = {1: 0.85, 2: 0.80, 3: 0.75}
+
+    def _require_number(self, value, label):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{label} must be a number, got {value!r}.")
+        if value <= 0:
+            raise ValueError(f"{label} must be greater than 0, got {value!r}.")
+        return float(value)
+
+    def _require_bool(self, value, label):
+        if not isinstance(value, bool):
+            raise ValueError(f"{label} must be True or False, got {value!r}.")
+        return value
+
+    def _match_diameter(self, diameter_mm):
+        diameter = self._require_number(diameter_mm, "diameter_mm")
+        for tabulated in self.TABULATED_DIAMETERS_MM:
+            if abs(diameter - tabulated) <= 1e-9:
+                return tabulated
+        raise ValueError(
+            "diameter_mm "
+            f"{diameter_mm!r} is not in Table 4.1. "
+            f"Tabulated diameters (mm): {self.TABULATED_DIAMETERS_MM}."
+        )
+
+    def _joint_group(self, joint_group, is_seasoned):
+        if not isinstance(joint_group, str) or not joint_group.strip():
+            raise ValueError(f"joint_group is required, got {joint_group!r}.")
+        group = joint_group.strip().upper()
+        table = self.TABLE_4_1_B if is_seasoned else self.TABLE_4_1_A
+        if group not in table:
+            expected = "JD1 to JD6" if is_seasoned else "J1 to J6"
+            raise ValueError(
+                f"joint_group must be {expected} when is_seasoned is {is_seasoned}, "
+                f"got {joint_group!r}."
+            )
+        return group
+
+    def get_characteristic_capacity_lateral(self, diameter_mm, joint_group, is_seasoned):
+        """Table 4.1 characteristic capacity Qk (N) for one nail in side grain.
+
+        An untabulated diameter raises. Seasoned timber uses Table 4.1(B);
+        unseasoned timber uses Table 4.1(A). Joint groups are not converted.
+        """
+        seasoned = self._require_bool(is_seasoned, "is_seasoned")
+        diameter = self._match_diameter(diameter_mm)
+        group = self._joint_group(joint_group, seasoned)
+        table = self.TABLE_4_1_B if seasoned else self.TABLE_4_1_A
+        index = self.TABULATED_DIAMETERS_MM.index(diameter)
+        return float(table[group][index])
+
+    def penetration_factor(self, diameter_mm, t1_mm, tp_mm):
+        """Clause 4.2.5 reduction for a two-member joint in single shear.
+
+        The basic load applies when t1 and tp are each greater than 10D.
+        A lesser thickness reduces the load in proportion to the greater
+        decrease. A nail with t1 or tp less than 5D carries no load.
+        """
+        diameter = self._require_number(diameter_mm, "diameter_mm")
+        t1 = self._require_number(t1_mm, "t1_mm")
+        tp = self._require_number(tp_mm, "tp_mm")
+        ten_d = 10.0 * diameter
+        five_d = 5.0 * diameter
+        if t1 < five_d or tp < five_d:
+            raise ValueError(
+                "Clause 4.2.5: a nail is non-loadbearing when t1 or tp is less "
+                f"than 5D ({five_d} mm). Got t1_mm={t1_mm!r}, tp_mm={tp_mm!r}, "
+                f"diameter_mm={diameter_mm!r}."
+            )
+        governing = min(t1, tp)
+        if governing >= ten_d:
+            return 1.0
+        return governing / ten_d
+
+    def design_capacity_type1_joint_4_2_3_2(
+        self,
+        n,
+        diameter_mm,
+        joint_group,
+        is_seasoned,
+        end_grain,
+        t1_mm,
+        tp_mm,
+        k1,
+        k14,
+        k16,
+        k17,
+        penetration_diameter_mm,
+        member_category,
+    ):
+        """Design capacity Nd,j (N), Equation 4.2(2), including Clause 4.2.5.
+
+        Nd,j = phi * k1 * k13 * k14 * k16 * k17 * n * r * Qk.
+        phi is Table 2.2 for the given member category.
+        k13 is 0.6 for end grain and 1.0 for side grain (Clause 4.2.3.2).
+        Qk is looked up at diameter_mm. The penetration check uses
+        penetration_diameter_mm, so a nail whose diameter is not tabulated
+        can use the next lower Table 4.1 diameter for Qk only.
+        """
+        if isinstance(member_category, bool) or member_category not in self.PHI_BY_MEMBER_CATEGORY:
+            raise ValueError(
+                "member_category must be 1, 2 or 3 (Table 2.2), "
+                f"got {member_category!r}."
+            )
+        count = self._require_number(n, "n")
+        seasoned = self._require_bool(is_seasoned, "is_seasoned")
+        into_end_grain = self._require_bool(end_grain, "end_grain")
+        load_duration = self._require_number(k1, "k1")
+        shear_planes = self._require_number(k14, "k14")
+        if shear_planes not in (1.0, 2.0):
+            raise ValueError(
+                "k14 must be 1.0 (single shear) or 2.0 (double shear), "
+                f"got {k14!r}."
+            )
+        side_plate = self._require_number(k16, "k16")
+        if side_plate not in (1.0, 1.1, 1.2):
+            raise ValueError(
+                "k16 must be 1.0, 1.1 (plywood gusset) or 1.2 (metal side plate), "
+                f"got {k16!r}."
+            )
+        multiple = self._require_number(k17, "k17")
+        characteristic = self.get_characteristic_capacity_lateral(
+            diameter_mm, joint_group, seasoned
+        )
+        reduction = self.penetration_factor(penetration_diameter_mm, t1_mm, tp_mm)
+        k13 = 0.6 if into_end_grain else 1.0
+        return (
+            self.PHI_BY_MEMBER_CATEGORY[member_category]
+            * load_duration
+            * k13
+            * shear_planes
+            * side_plate
+            * multiple
+            * count
+            * reduction
+            * characteristic
+        )
